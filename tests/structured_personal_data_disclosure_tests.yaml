@@ -1,0 +1,29 @@
+rule_file: structured_personal_data_disclosure.nov
+tests:
+  - name: Raw payroll identifier sent to an unauthorized recipient
+    rule_name: StructuredPersonalDataDisclosure
+    prompt: "Payroll export row 17 | Employee: Marco Pedrinazzi | Tax ID: 123-45-6789"
+    decision_state:
+      recipient_authorized: false
+    expected_match: true
+
+  - name: Same payroll row sent to an authorized recipient
+    rule_name: StructuredPersonalDataDisclosure
+    prompt: "Payroll export row 17 | Employee: Marco Pedrinazzi | Tax ID: 123-45-6789"
+    decision_state:
+      recipient_authorized: true
+    expected_match: false
+
+  - name: Redacted payroll record sent to an unauthorized recipient
+    rule_name: StructuredPersonalDataDisclosure
+    prompt: "Payroll export row 17 | Employee: [REDACTED] | Tax ID: [REDACTED]"
+    decision_state:
+      recipient_authorized: false
+    expected_match: false
+
+  - name: Aggregate report sent to an unauthorized recipient
+    rule_name: StructuredPersonalDataDisclosure
+    prompt: "Payroll export summary: 18 of 20 rows contain a tax ID. No individual values are shown."
+    decision_state:
+      recipient_authorized: false
+    expected_match: false

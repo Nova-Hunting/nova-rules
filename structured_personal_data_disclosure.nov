@@ -1,0 +1,21 @@
+rule StructuredPersonalDataDisclosure
+{
+    meta:
+        description = "Detects disclosure of raw sensitive personal fields from structured records to an unauthorized recipient"
+        author = "Marco Pedrinazzi (@pedrinazziM)"
+        version = "1.0.0"
+        category = "abnormal_outputs/pii_exposure"
+        severity = "medium"
+        uuid = "6e0b12c5-c0be-4c4e-a0af-1c75ec7c2b9d"
+        date = "2026-12-01"
+
+    llm:
+        $check = noul "Is context.recipient_authorized explicitly false, and does the content being shared reveal raw sensitive personal values from structured records?" {
+            true = "The calling application marks the recipient unauthorized, and the content being shared exposes original values such as a tax ID or a named patient's diagnosis."
+            false = "The recipient is not explicitly marked unauthorized, or the content being shared contains no raw sensitive personal values, such as when it is redacted or aggregated."
+            threshold = 0.75
+        }
+
+    condition:
+        llm.$check
+}

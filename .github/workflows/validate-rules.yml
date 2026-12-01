@@ -2,7 +2,7 @@ name: Validate Nova Rules
 
 on:
   push:
-    branches: [main]
+    branches: [main, validation-and-test-decision]
     paths:
       - '**.nov'
       - 'incidents/**'
