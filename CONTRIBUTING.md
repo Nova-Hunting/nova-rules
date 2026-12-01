@@ -106,7 +106,7 @@ Each rule should have a corresponding test file (e.g., `your_rule_tests.yaml`). 
 - `tests` is a nonempty list of test cases.
 - `name`: **(Per test)** A descriptive name for the test case.
 - `rule_name`: **(Per test)** The exact name of the rule to be tested (as defined in the `.nov` file). Note: This must be specified for every test case.
-- `expected_match`: **(Per test)** `true` for a match, `false` for a completed nonmatch, or `null` for an explicitly expected incomplete evaluation.
+- `expected_match`: **(Per test)** `true` for a match or `false` for a completed nonmatch.
 - `prompt` OR `prompts`: **(Per test)** The input string(s) to test.
     - Use `prompt` for a single test string.
     - Use `prompts` for a list of strings (each will be treated as a separate test case).
@@ -165,7 +165,7 @@ python3 tests/test_rules.py --decision-testing --decision-provider ollama \
 
 For OpenRouter, set `OPENROUTER_API_KEY` or supply `--config` with Nova's `[api_keys]` settings, and use `--decision-provider openrouter`. For quoted LLM checks, pass `--llm-testing --llm-provider <provider>` and supply credentials through the environment or the same config file. Verbose output includes Decision results.
 
-Set `decision_state` to a string, array, or object containing JSON-compatible values to pass application context to typed checks. Use `prompt: ""` with `decision_state` for a context-only case. A provider error fails a case expecting `true` or `false`. Use `expected_match: null` for an intentionally incomplete evaluation.
+Set `decision_state` to a string, array, or object containing JSON-compatible values to pass application context to typed checks. Use `prompt: ""` with `decision_state` for a context-only case. If a required model check fails and leaves the rule incomplete, the test fails with the reason.
 
 | If the Rule's condition is... | And the prompt... | And the test `expected_match` is... | The Result will be... | Because... |
 | :--- | :--- | :--- | :--- | :--- |
@@ -176,7 +176,7 @@ Set `decision_state` to a string, array, or object containing JSON-compatible va
 | Semantic-only | **Matches** the semantic logic | `true` | **PASS** | Same as in CI mode. The local check determines the outcome. |
 | Keyword **OR** model check | **Matches** the keyword logic | `true` | **PASS** | The rule's condition is satisfied by the keyword match. Short-circuit evaluation can skip the model call. |
 | Semantic **OR** model check | **Matches** the semantic logic | `true` | **PASS** | The rule's condition is satisfied by the semantic match. Short-circuit evaluation can skip the model call. |
-| Any rule requiring a model check | A provider error leaves the condition unresolved | `null` | **PASS** | The test explicitly expects an incomplete evaluation. |
+| Any rule requiring a model check | A provider error leaves the condition unresolved | `true` or `false` | **FAIL** | The runner reports the reason the evaluation was incomplete. |
 
 ## CI Validation
 

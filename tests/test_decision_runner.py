@@ -77,6 +77,10 @@ class DecisionRunnerTest(unittest.TestCase):
             self.assertEqual(test_rules.run(self.root, self.tests_dir),
                              (0, {"passed": 1, "failed": 0, "skipped": 2}))
         factory.assert_not_called()
+        self.rule_file.write_text(RULE.replace("keywords.$literal or", "keywords.$literal and"), encoding="utf-8")
+        self.write_cases({"prompt": "review request", "expected_match": False})
+        self.assertEqual(test_rules.run(self.root, self.tests_dir),
+                         (0, {"passed": 1, "failed": 0, "skipped": 0}))
         self.rule_file.write_text(RULE.replace('["read"]', '["unknown"]'), encoding="utf-8")
         self.assertEqual(validate_syntax(self.root)[0], 1)
 
@@ -92,7 +96,7 @@ class DecisionRunnerTest(unittest.TestCase):
     def test_live_outcomes_with_stub(self):
         self.write_cases(*(
             {"prompt": "", "decision_state": {"approved": value}, "expected_match": expected}
-            for value, expected in [(True, True), (False, False), (None, None), (None, False)]
+            for value, expected in [(True, True), (False, False), (None, True), (None, False)]
         ))
 
         def evaluate(patterns, state):
@@ -114,14 +118,18 @@ class DecisionRunnerTest(unittest.TestCase):
         evaluator.evaluate_many.side_effect = evaluate
         llm = Mock()
         llm.evaluate_prompt.return_value = (True, 1.0, {})
+        output = StringIO()
         with (
+            redirect_stdout(output),
             patch.object(test_rules, "create_decision_evaluator", return_value=evaluator) as factory,
             patch.object(test_rules, "get_validated_evaluator", return_value=llm),
         ):
             self.assertEqual(test_rules.run(
                 self.root, self.tests_dir, llm_testing=True, llm_provider="openai",
                 decision_testing=True, decision_provider="ollama", decision_model="test-model",
-            ), (1, {"passed": 3, "failed": 1, "skipped": 0}))
+            ), (1, {"passed": 2, "failed": 2, "skipped": 0}))
+        self.assertIn("evaluation incomplete, expected=True, incomplete=evaluator_error", output.getvalue())
+        self.assertIn("evaluation incomplete, expected=False, incomplete=evaluator_error", output.getvalue())
         llm.evaluate_prompt.assert_called()
         self.assertEqual(factory.call_args.args[0].model, "test-model")
         self.assertEqual(evaluator.evaluate_many.call_count, 4)
@@ -133,11 +141,11 @@ class DecisionRunnerTest(unittest.TestCase):
         self.assertTrue(should_run_rule_tests(["tests/example.yaml"], self.tests_dir))
         self.assertTrue(should_run_rule_tests(["requirements.txt"], self.tests_dir))
 
-    def test_invalid_decision_state_fails_even_when_incomplete_is_expected(self):
+    def test_invalid_decision_state_fails(self):
         self.write_cases({
             "prompt": "review",
             "decision_state": {"date": date(2026, 12, 1)},
-            "expected_match": None,
+            "expected_match": False,
         })
         self.assertEqual(test_rules.run(self.root, self.tests_dir),
                          (1, {"passed": 0, "failed": 1, "skipped": 0}))
@@ -174,9 +182,12 @@ class DecisionRunnerTest(unittest.TestCase):
             self.assertEqual(factory.call_args.kwargs["api_key"], "fixture-key")
             self.assertNotIn("OPENROUTER_API_KEY", os.environ)
 
-    def test_missing_expected_match_is_invalid(self):
-        self.write_cases({"prompt": "known result"})
-        self.assertEqual(test_rules.run(self.root, self.tests_dir)[0], 1)
+    def test_expected_match_requires_a_boolean(self):
+        for fields in ({}, {"expected_match": None}):
+            with self.subTest(fields=fields):
+                self.write_cases({"prompt": "known result", **fields})
+                with self.assertRaisesRegex(ValueError, "expected_match must be true or false"):
+                    test_rules.load_test_cases(self.tests_dir)
 
 
 if __name__ == "__main__":
