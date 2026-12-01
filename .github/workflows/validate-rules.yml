@@ -87,9 +87,11 @@ jobs:
     name: Rule Tests
     needs: [syntax]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Run yamllint
         uses: ibiqlik/action-yamllint@v3
@@ -111,7 +113,26 @@ jobs:
           uv venv
           uv pip install -r requirements.txt
 
+      - name: Check whether rule tests are affected
+        id: rule-tests
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          run_tests=$(uv run --no-project tests/should_run_rule_tests.py "$BASE_SHA")
+          echo "run=$run_tests" >> "$GITHUB_OUTPUT"
+          if [ "$run_tests" = false ]; then
+            echo "No changed rules have associated YAML test cases."
+          fi
+
+      - name: Test Decision integration
+        run: uv run --no-project tests/test_decision_runner.py
+
+      - name: Install semantic dependencies
+        if: steps.rule-tests.outputs.run == 'true'
+        run: uv pip install --torch-backend cpu -r requirements.txt "nova-hunting[semantic]"
+
       - name: Cache HuggingFace models
+        if: steps.rule-tests.outputs.run == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
@@ -119,4 +140,5 @@ jobs:
           restore-keys: ${{ runner.os }}-hf-
 
       - name: Run rule tests
+        if: steps.rule-tests.outputs.run == 'true'
         run: uv run --no-project tests/test_rules.py --rules-dir . --tests-dir tests/ -v
