@@ -80,6 +80,15 @@ class DecisionRunnerTest(unittest.TestCase):
         self.rule_file.write_text(RULE.replace('["read"]', '["unknown"]'), encoding="utf-8")
         self.assertEqual(validate_syntax(self.root)[0], 1)
 
+    def test_verbose_skip_label(self):
+        self.write_cases({"prompt": "review request", "expected_match": False})
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(test_rules.run(self.root, self.tests_dir, verbose=True),
+                             (0, {"passed": 0, "failed": 0, "skipped": 1}))
+        self.assertIn("[SKIP]", output.getvalue())
+        self.assertIn("case 1 (DecisionExample): required checks were omitted", output.getvalue())
+
     def test_live_outcomes_with_stub(self):
         self.write_cases(*(
             {"prompt": "", "decision_state": {"approved": value}, "expected_match": expected}

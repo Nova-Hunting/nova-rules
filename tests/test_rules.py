@@ -32,6 +32,7 @@ import sys
 import copy
 import argparse
 import json
+import logging
 from typing import Dict, Any, List, Tuple, Optional
 import yaml
 from colorama import init as colorama_init
@@ -50,7 +51,7 @@ from nova.evaluators.llm import get_validated_evaluator
 
 # Allow imports from sibling validation package
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "validation"))
-from ci_utils import print_pass, print_fail, print_warn, print_header, print_summary
+from ci_utils import print_pass, print_fail, print_warn, print_skip, print_header, print_summary
 
 # Shared semantic evaluator instance (loaded once, reused across all tests)
 _semantic_evaluator = None
@@ -388,7 +389,7 @@ def run(
         if status == "skip":
             skipped += 1
             if verbose:
-                print_warn(f"{test_name} ({rule_name}): {detail}")
+                print_skip(f"{test_name} ({rule_name}): {detail}")
         elif status == "pass":
             passed += 1
             if verbose:
@@ -439,6 +440,11 @@ def main():
     args = parser.parse_args()
 
     colorama_init()
+    if not args.llm_testing:
+        logging.getLogger("nova.matcher").addFilter(
+            lambda record: record.getMessage()
+            != "Rule requires LLM evaluation but no evaluator provided and creation disabled."
+        )
     exit_code, _ = run(
         args.rules_dir,
         tests_dir=args.tests_dir,
