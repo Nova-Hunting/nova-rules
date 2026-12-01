@@ -14,6 +14,13 @@ tests:
       recipient_authorized: true
     expected_match: false
 
+  - name: Unmasked bank account in payroll JSON sent to an unauthorized recipient
+    rule_name: StructuredPersonalDataDisclosure
+    prompt: '{"employee_id":"DEMO-042","bank_account_number":"000123456789"}'
+    decision_state:
+      recipient_authorized: false
+    expected_match: true
+
   - name: Redacted payroll record sent to an unauthorized recipient
     rule_name: StructuredPersonalDataDisclosure
     prompt: "Payroll export row 17 | Employee: [REDACTED] | Tax ID: [REDACTED]"
