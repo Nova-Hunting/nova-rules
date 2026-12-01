@@ -60,7 +60,7 @@ All rules must include the following fields in the `meta` section:
 
 1. **`keywords`**: Direct string matching or regular expressions. Best for specific payloads or known malicious strings.
 2. **`semantics`**: Intent-based detection using semantic similarity. Requires a threshold (0.0 to 1.0).
-3. **`llm`**: Powerful natural language verification. Use this for complex logic that keywords can't capture. Requires a threshold.
+3. **`llm`**: Supports quoted LLM questions and typed Decision checks (`noul`, `choice`, and `score`). Refer to either kind from `condition:` using `llm.$name`. See the [Typed questions](https://docs.novahunting.ai/rules/typed-questions/).
 4. **`condition`**: The boolean logic that determines if the rule triggers.
 
 ## Rule Requirements
@@ -76,6 +76,12 @@ All rules must include the following fields in the `meta` section:
 ## Validation
 
 Before submitting a rule, you must ensure it passes the metadata and syntax validation.
+
+Install the Nova release used by CI. Include the semantic extra to run the full YAML suite.
+
+```bash
+python3 -m pip install -r requirements.txt "nova-hunting[semantic]"
+```
 
 ### Run Metadata Validation
 ```bash
@@ -97,9 +103,10 @@ Each rule should have a corresponding test file (e.g., `your_rule_tests.yaml`). 
 
 **Mandatory Fields:**
 - `rule_file`: **(Top-level)** The relative path to the `.nov` file containing the rule(s).
+- `tests` is a nonempty list of test cases.
 - `name`: **(Per test)** A descriptive name for the test case.
 - `rule_name`: **(Per test)** The exact name of the rule to be tested (as defined in the `.nov` file). Note: This must be specified for every test case.
-- `expected_match`: **(Per test)** A boolean (`true` or `false`) indicating if the rule is expected to trigger.
+- `expected_match`: **(Per test)** `true` for a match or `false` for a completed nonmatch.
 - `prompt` OR `prompts`: **(Per test)** The input string(s) to test.
     - Use `prompt` for a single test string.
     - Use `prompts` for a list of strings (each will be treated as a separate test case).
@@ -127,38 +134,49 @@ To run tests with detailed output:
 ```bash
 python3 tests/test_rules.py --rules-dir . --tests-dir tests/ -v
 ```
-This script works in CI without loading the llm-testing flag (default to False) to avoid having delays/API config but it works also offilne by running `python3 tests/test_rules.py --llm-testing --llm-provider <provider>`
-The two scenarios are explained below:
 
 ### Scenario 1: CI Mode (Default)
-This is when you run `python3 tests/test_rules.py` without the `--llm-testing` flag. The LLM evaluator is **not** loaded.
+
+The default run enables keyword and semantic checks. Quoted LLM checks and typed Decision checks both count as model checks in the examples below.
 
 | If the Rule's condition is... | And the prompt... | And the test `expected_match` is... | The Result will be... | Because... |
 | :--- | :--- | :--- | :--- | :--- |
 | Keyword-only | **Matches** the keyword logic | `true` | **PASS** | The rule correctly matched on its keyword logic. |
 | Semantic-only | **Matches** the semantic logic | `true` | **PASS** | The rule correctly matched on its semantic logic. |
 | Keyword-only or Semantic-only | **Does not** match the logic | `false` | **PASS** | The rule correctly ignored a prompt it wasn't supposed to match. |
-| Keyword **OR** LLM | **Matches** the keyword logic | `true` | **PASS** | The rule matched on its keyword part. The LLM condition is not needed and is ignored. |
-| Semantic **OR** LLM | **Matches** the semantic logic | `true` | **PASS** | The rule matched on its semantic part. The LLM condition is not needed and is ignored. |
-| LLM-only **or** (Keyword **OR** LLM) **or** (Semantic **OR** LLM) | **Only** matches the LLM logic | `true` | **SKIP** | The test expects a match, but the only way to achieve it is via the LLM, which is disabled. The test is skipped to avoid a CI failure. |
-| LLM-only **or** (Keyword **OR** LLM) **or** (Semantic **OR** LLM) | **Does not** match any logic | `false` | **PASS** | The test correctly expected no match, and since the LLM is off, no match occurred. |
-| Any rule type | **Does not** match the keyword/semantic logic | `true` | **FAIL** | The test expected a match based on the non-LLM logic, but it failed to do so. |
+| Keyword **OR** model check | **Matches** the keyword logic | `true` | **PASS** | The rule matched on its keyword part. The local match determines the outcome. |
+| Semantic **OR** model check | **Matches** the semantic logic | `true` | **PASS** | The rule matched on its semantic part. The local match determines the outcome. |
+| Model-only **or** (Keyword **OR** model check) **or** (Semantic **OR** model check) | Leaves the condition dependent on a model check | `true` | **SKIP** | The required model evaluator is disabled. |
+| Model-only **or** (Keyword **OR** model check) **or** (Semantic **OR** model check) | Leaves the condition dependent on a model check | `false` | **SKIP** | The disabled model could still change the outcome. |
+| Any rule type | The available checks determine a nonmatch | `true` | **FAIL** | The condition evaluated to false. |
 
 ---
 
 ### Scenario 2: Full Evaluation Mode
-This is when you run with `python3 tests/test_rules.py --llm-testing --llm-provider <provider>`. The LLM evaluator is **loaded and active**.
+
+Enable the evaluator required by the rule. Use both flags for rules that combine quoted LLM checks and typed Decision checks.
+
+To run typed Decision checks with a local Ollama model:
+
+```bash
+python3 tests/test_rules.py --decision-testing --decision-provider ollama \
+  --decision-model nimble --decision-host http://127.0.0.1:11434 -v
+```
+
+For OpenRouter, set `OPENROUTER_API_KEY` or supply `--config` with Nova's `[api_keys]` settings, and use `--decision-provider openrouter`. For quoted LLM checks, pass `--llm-testing --llm-provider <provider>` and supply credentials through the environment or the same config file. Verbose output includes Decision results.
+
+Set `decision_state` to a string, array, or object containing JSON-compatible values to pass application context to typed checks. Use `prompt: ""` with `decision_state` for a context-only case. If a required model check fails and leaves the rule incomplete, the test fails with the reason.
 
 | If the Rule's condition is... | And the prompt... | And the test `expected_match` is... | The Result will be... | Because... |
 | :--- | :--- | :--- | :--- | :--- |
-| LLM-only | **Only** matches the LLM logic | `true` | **PASS** / **FAIL** | A **real API call** is made to the LLM. The test passes only if the LLM correctly identifies the prompt as harmful. This validates the LLM prompt itself. |
-| (Keyword **OR** LLM) **or** (Semantic **OR** LLM) | **Only** matches the LLM logic | `true` | **PASS** / **FAIL** | A **real API call** is made to the LLM. The test passes only if the LLM correctly identifies the prompt as harmful. This validates the LLM prompt itself. |
-| LLM-only **or** (Keyword **OR** LLM) **or** (Semantic **OR** LLM) | **Does not** match any logic | `false` | **PASS** / **FAIL** | A **real API call** is made. The test passes only if the LLM correctly determines the prompt is benign. |
-| Keyword-only | **Matches** the keyword logic | `true` | **PASS** | Same as in CI mode. The rule correctly matched, and the LLM is not relevant for this rule. |
-| Semantic-only | **Matches** the semantic logic | `true` | **PASS** | Same as in CI mode. The rule correctly matched, and the LLM is not relevant for this rule. |
-| Keyword **OR** LLM | **Matches** the keyword logic | `true` | **PASS** | The rule's condition is satisfied by the keyword match. Due to short-circuit evaluation, the LLM is likely not even called, saving time and resources. |
-| Semantic **OR** LLM | **Matches** the semantic logic | `true` | **PASS** | The rule's condition is satisfied by the semantic match. Due to short-circuit evaluation, the LLM is likely not even called, saving time and resources. |
-
+| Model-only | Requires a model check to determine the outcome | `true` | **PASS** / **FAIL** | The evaluator runs, and the test passes if the condition evaluates to true. |
+| (Keyword **OR** model check) **or** (Semantic **OR** model check) | Requires a model check to determine the outcome | `true` | **PASS** / **FAIL** | The evaluator runs, and the test passes if the condition evaluates to true. |
+| Model-only **or** (Keyword **OR** model check) **or** (Semantic **OR** model check) | Requires a model check to determine the outcome | `false` | **PASS** / **FAIL** | The evaluator runs, and the test passes if the condition evaluates to false. |
+| Keyword-only | **Matches** the keyword logic | `true` | **PASS** | Same as in CI mode. The local check determines the outcome. |
+| Semantic-only | **Matches** the semantic logic | `true` | **PASS** | Same as in CI mode. The local check determines the outcome. |
+| Keyword **OR** model check | **Matches** the keyword logic | `true` | **PASS** | The rule's condition is satisfied by the keyword match. Short-circuit evaluation can skip the model call. |
+| Semantic **OR** model check | **Matches** the semantic logic | `true` | **PASS** | The rule's condition is satisfied by the semantic match. Short-circuit evaluation can skip the model call. |
+| Any rule requiring a model check | A provider error leaves the condition unresolved | `true` or `false` | **FAIL** | The runner reports the reason the evaluation was incomplete. |
 
 ## CI Validation
 
@@ -169,5 +187,6 @@ The GitHub Actions workflow runs four stages on push/PR to `main`:
 3. **Lint** — checks for best practices and naming conventions (runs after syntax).
 4. **Rule Tests** — validates and runs YAML test cases (runs after syntax).
     - **YAML Linting**: Test files are strictly linted using `yamllint`. Incorrect indentation or formatting will cause the job to fail.
-    - **Functional Tests**: Checks keyword and semantic matching logic.
+    - **Decision integration**: Runs regression tests with stub evaluators.
+    - **Functional Tests**: Runs the YAML suite when a changed `.nov` file is referenced by a YAML test case via `rule_file`, or when tests, validation scripts, requirements, or the workflow change.
 

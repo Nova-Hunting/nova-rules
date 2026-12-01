@@ -68,6 +68,11 @@ def print_warn(msg: str) -> None:
     print(f"  {Fore.YELLOW}[WARN]{Style.RESET_ALL} {msg}")
 
 
+def print_skip(msg: str) -> None:
+    """Print yellow SKIP message."""
+    print(f"  {Fore.YELLOW}[SKIP]{Style.RESET_ALL} {msg}")
+
+
 def print_info(msg: str) -> None:
     """Print info message."""
     print(f"  [INFO] {msg}")

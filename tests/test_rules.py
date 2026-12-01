@@ -11,7 +11,11 @@ directory. Each test case defines a prompt and an expected outcome (i.e., whethe
 a rule should match or not). The script then runs the Nova matching engine against
 each prompt and compares the actual outcome with the expected one.
 
-The test runner supports three types of matching:
+Decision model checks evaluate prompts through a live model only with --decision-testing.
+Required decision model checks are otherwise skipped. Optional decision_state supplies
+caller context. An incomplete live evaluation fails the test.
+
+The test runner also supports:
 - **Keyword Matching**: The default and most common type of matching.
 - **Semantic Matching**: For rules that use semantic vectors for matching.
 - **LLM-based Matching**: For rules that require a Large Language Model for
@@ -25,26 +29,32 @@ LLM provider with `--llm-provider`.
 
 import os
 import sys
-import re
 import copy
 import argparse
+import json
+import logging
 from typing import Dict, Any, List, Tuple, Optional
 import yaml
 from colorama import init as colorama_init
 from nova.core.parser import NovaRuleFileParser, NovaParserError
 from nova.core.matcher import NovaMatcher
 from nova.core.rules import NovaRule
+from nova.core.decision import NovaEvaluationError
+from nova.evaluators.decision.config import DecisionConfig
+from nova.evaluators.decision.engine import OMITTED_REASONS
+from nova.evaluators.decision.factory import create_decision_evaluator
+from nova.evaluators.decision.state import snapshot_state
+from nova.utils.config import get_config
 from nova.evaluators.base import LLMEvaluator
 from nova.evaluators.semantics import DefaultSemanticEvaluator
 from nova.evaluators.llm import get_validated_evaluator
 
 # Allow imports from sibling validation package
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "validation"))
-from ci_utils import print_pass, print_fail, print_warn, print_header, print_summary
+from ci_utils import print_pass, print_fail, print_warn, print_skip, print_header, print_summary
 
 # Shared semantic evaluator instance (loaded once, reused across all tests)
 _semantic_evaluator = None
-_llm_evaluator = None
 
 
 def get_semantic_evaluator() -> DefaultSemanticEvaluator:
@@ -53,18 +63,6 @@ def get_semantic_evaluator() -> DefaultSemanticEvaluator:
     if _semantic_evaluator is None:
         _semantic_evaluator = DefaultSemanticEvaluator()
     return _semantic_evaluator
-
-
-def needs_llm(rule: NovaRule) -> bool:
-    """Check if a rule's condition requires LLM evaluation to ever match."""
-    condition = rule.condition.lower()
-    if "llm." in condition:
-        return True
-    for match in re.finditer(r"\$([a-zA-Z0-9_]+)", condition):
-        var_name = "$" + match.group(1)
-        if var_name in (rule.llms or {}):
-            return True
-    return False
 
 
 def load_test_cases(tests_dir: str) -> List[Dict[str, Any]]:
@@ -81,39 +79,57 @@ def load_test_cases(tests_dir: str) -> List[Dict[str, Any]]:
         for fname in sorted(files):
             if fname.endswith((".yaml", ".yml")) and not fname.startswith("."):
                 fpath = os.path.join(root, fname)
-                with open(fpath, "r") as f:
+                with open(fpath, encoding="utf-8") as f:
                     data = yaml.safe_load(f)
                 
-                if not data or "tests" not in data:
-                    continue
-                
-                rule_file = data.get("rule_file", "")
-                
+                if not isinstance(data, dict):
+                    raise ValueError(f"{fpath}: test file must be a mapping")
+                if "tests" not in data:
+                    raise ValueError(f"{fpath}: missing mandatory tests field")
+                if not isinstance(data["tests"], list) or not data["tests"]:
+                    raise ValueError(f"{fpath}: tests must be a nonempty list")
+
+                rule_file = data.get("rule_file")
+                if not isinstance(rule_file, str) or not rule_file.strip():
+                    raise ValueError(f"{fpath}: rule_file must be a nonempty string")
+
                 for tc in data["tests"]:
-                    tc["_source_yaml"] = fpath
+                    if not isinstance(tc, dict):
+                        raise ValueError(f"{fpath}: each test must be a mapping")
+                    for field in ("name", "rule_name"):
+                        if not isinstance(tc.get(field), str) or not tc[field].strip():
+                            raise ValueError(f"{fpath}: {field} must be a nonempty string")
+                    case = f"{fpath}: {tc['name']}"
+                    if type(tc.get("expected_match")) is not bool:
+                        raise ValueError(f"{case}: expected_match must be true or false")
+                    if "decision_answers" in tc:
+                        raise ValueError(f"{case}: unsupported decision_answers field. Use --decision-testing.")
+                    state = tc.get("decision_state")
+                    if state is not None and not isinstance(state, (str, list, dict)):
+                        raise ValueError(f"{case}: decision_state must be a string, array, or object")
+                    if ("prompt" in tc) == ("prompts" in tc):
+                        raise ValueError(f"{case}: provide exactly one of prompt or prompts")
                     tc["_rule_file"] = rule_file
 
-                    # Detect conflict before expansion
-                    if tc.get("prompt") and tc.get("prompts"):
-                        tc["_has_conflict"] = True
-
-                    # Expand multi-prompt test cases
-                    prompts = tc.get("prompts")
-                    if prompts and isinstance(prompts, list):
-                        base_name = tc.get("name")
-                        if not base_name:
-                            # We'll catch the missing name in the run loop
-                            test_cases.append(tc)
-                            continue
-
+                    if "prompt" in tc:
+                        prompt = tc["prompt"]
+                        if not isinstance(prompt, str) or not (
+                            prompt or state is not None
+                        ):
+                            raise ValueError(f"{case}: prompt must be nonempty or empty with decision_state")
+                        test_cases.append(tc)
+                    else:
+                        prompts = tc["prompts"]
+                        if not isinstance(prompts, list) or not prompts or any(
+                            not isinstance(prompt, str) or not prompt for prompt in prompts
+                        ):
+                            raise ValueError(f"{case}: prompts must contain nonempty strings")
                         for i, prompt in enumerate(prompts, 1):
                             expanded = copy.deepcopy(tc)
                             expanded["prompt"] = prompt
-                            expanded["name"] = f"{base_name} [{i}/{len(prompts)}]"
-                            expanded.pop("prompts", None)
+                            expanded["name"] = f"{tc['name']} [{i}/{len(prompts)}]"
+                            del expanded["prompts"]
                             test_cases.append(expanded)
-                    else:
-                        test_cases.append(tc)
     return test_cases
 
 
@@ -135,6 +151,7 @@ def run_test(
     expected_match: bool,
     llm_evaluator: Optional[LLMEvaluator] = None,
     verbose: bool = False,
+    *, decision_config: Optional[DecisionConfig] = None, decision_state=None, decision_evaluator=None,
 ) -> Tuple[str, str]:
     """
     Run a single test case against a rule.
@@ -145,51 +162,85 @@ def run_test(
 
     The function returns a status string ("pass", "fail", or "skip") and a
     detailed message explaining the outcome. A test is marked as "skip" if it
-    requires LLM evaluation but no LLM evaluator is provided.
+    depends on a disabled evaluator.
 
     Args:
         rule: The `NovaRule` object to be tested.
         prompt: The input prompt to test against the rule.
-        expected_match: A boolean indicating the expected outcome.
+        expected_match: The expected match result.
         llm_evaluator: An optional `LLMEvaluator` instance. If provided, LLM-based
                        evaluation will be performed.
         verbose: If `True`, includes additional details in the output message.
+        decision_config: Runtime Decision options; disabled by default.
+        decision_state: Optional caller-supplied context for the scan.
+        decision_evaluator: Shared evaluator for live Decision testing.
 
     Returns:
         A tuple containing the test status ("pass", "fail", or "skip") and a
         detailed message about the test result.
     """
-    rule_needs_llm = needs_llm(rule)
+    if type(expected_match) is not bool:
+        return "fail", "expected_match must be true or false"
+    decision_config = decision_config or DecisionConfig()
+    if rule.decision:
+        try:
+            snapshot_state(prompt, decision_state, max_bytes=decision_config.max_request_bytes)
+        except (ValueError, RecursionError, UnicodeError) as error:
+            return "fail", f"Invalid Decision input: {error}"
 
     matcher = NovaMatcher(
         rule,
-        semantic_evaluator=get_semantic_evaluator(),
+        semantic_evaluator=get_semantic_evaluator() if rule.semantics else None,
         llm_evaluator=llm_evaluator,
-        create_llm_evaluator=True if llm_evaluator else False,
+        create_llm_evaluator=False,
+        decision_config=decision_config, decision_evaluator=decision_evaluator,
     )
-    result = matcher.check_prompt(prompt)
-    actual_match = result["matched"]
+    try:
+        result = matcher.check_prompt(prompt, decision_state=decision_state)
+        causes = []
+    except NovaEvaluationError as error:
+        result, causes = error.result, error.causes
 
-    if actual_match == expected_match:
-        detail = f"matched={actual_match}, expected={expected_match}"
-        if verbose and result.get("matching_keywords"):
-            detail += f", keywords={result['matching_keywords']}"
-        return "pass", detail
+    if result.get("evaluation_complete") is False:
+        causes = causes or [entry.rsplit(": ", 1)[-1] for entry in result["unresolved"]]
+        if causes and set(causes) <= OMITTED_REASONS:
+            return "skip", (
+                f"required checks were omitted ({', '.join(sorted(set(causes)))}); "
+                "enable/configure their evaluators with --decision-testing or --llm-testing"
+            )
+    else:
+        warnings = result.get("debug", {}).get("evaluation_warnings", [])
+        if warnings and not rule.decision:
+            if llm_evaluator is None and all(
+                warning.endswith("requires LLM evaluation, but no LLM evaluator is available.")
+                for warning in warnings
+            ):
+                return "skip", "condition requires LLM evaluation (run with --llm-testing)"
+            causes = warnings
 
-    # Mismatch: expected True but got False, rule needs LLM, and no LLM evaluator provided
-    if (
-        expected_match
-        and not actual_match
-        and rule_needs_llm
-        and not llm_evaluator
-    ):
-        return "skip", "condition requires LLM evaluation (run with --llm-testing)"
-
-    detail = f"matched={actual_match}, expected={expected_match}"
+    complete = not causes and result.get("evaluation_complete") is not False
+    outcome = f"matched={result['matched']}" if complete else "evaluation incomplete"
+    detail = f"{outcome}, expected={expected_match}"
+    if causes:
+        detail += f", incomplete={','.join(sorted(set(causes)))}"
+    if verbose and result.get("decision_results"):
+        detail += f", decision={json.dumps(result['decision_results'], ensure_ascii=False)}"
     if verbose and result.get("matching_keywords"):
         detail += f", keywords={result['matching_keywords']}"
-    if result.get("llm_evaluation"):
-        detail += f", llm_result={result['llm_evaluation']}"
+    if verbose and result.get("semantic_scores"):
+        sem_parts = []
+        for k, v in result["semantic_scores"].items():
+            sem_parts.append(f"{k}={v:.3f}")
+        detail += f", sem={{{', '.join(sem_parts)}}}"
+    if verbose and result.get("llm_scores"):
+        llm_parts = []
+        for k, v in result["llm_scores"].items():
+            llm_parts.append(f"{k}={v:.3f}")
+        detail += f", llm={{{', '.join(llm_parts)}}}"
+
+    if complete and result['matched'] == expected_match:
+        return "pass", detail
+
     return "fail", detail
 
 
@@ -200,6 +251,11 @@ def run(
     llm_testing: bool = False,
     llm_provider: Optional[str] = None,
     llm_model: Optional[str] = None,
+    decision_testing: bool = False,
+    decision_provider: Optional[str] = None,
+    decision_model: Optional[str] = None,
+    decision_host: Optional[str] = None,
+    config: Optional[str] = None,
     **kwargs,
 ) -> Tuple[int, Dict[str, Any]]:
     """
@@ -225,7 +281,21 @@ def run(
     Returns:
         A tuple containing the exit code and a dictionary with the test results.
     """
-    global _llm_evaluator
+    llm_evaluator = None
+    options = {"enabled": decision_testing}
+    options.update({
+        key: value
+        for key, value in (("provider", decision_provider), ("model", decision_model), ("host", decision_host))
+        if value is not None
+    })
+    try:
+        if config:
+            get_config(config)
+        decision_config = DecisionConfig.resolve(options) if decision_testing else DecisionConfig()
+        decision_evaluator = create_decision_evaluator(decision_config) if decision_testing else None
+    except (OSError, ValueError, TypeError) as error:
+        print_fail(f"Invalid configuration: {error}")
+        return 1, {"passed": 0, "failed": 1, "skipped": 0}
     rules_dir = os.path.abspath(rules_dir)
     tests_dir = os.path.abspath(tests_dir)
 
@@ -233,23 +303,36 @@ def run(
         print_fail(f"Tests directory not found: {tests_dir}")
         return 1, {"passed": 0, "failed": 1, "skipped": 0}
 
-    # Setup LLM evaluator if requested
     if llm_testing:
-        if not llm_provider:
-            print_fail("LLM testing enabled, but --llm-provider is not specified.")
-            return 1, {"passed": 0, "failed": 1, "skipped": 0}
+        args = argparse.Namespace(config=config, llm=llm_provider, model=llm_model)
+        unset_config_keys = set()
         try:
-            _llm_evaluator = get_validated_evaluator(
-                llm_provider, model=llm_model, verbose=verbose
-            )
-            print_header(f"LLM testing enabled with {llm_provider} (model: {llm_model or 'default'})")
-        except ValueError as e:
-            print_fail(f"Failed to initialize LLM evaluator: {e}")
-            return 1, {"passed": 0, "failed": 1, "skipped": 0}
+            if config:
+                from nova.novarun import CONFIG_API_KEY_ENV, apply_config_to_args
 
-    test_cases = load_test_cases(tests_dir)
+                config_keys = {*CONFIG_API_KEY_ENV.values(), "NOVA_LLM_MODEL",
+                               "AZURE_OPENAI_ENDPOINT", "OLLAMA_HOST"}
+                unset_config_keys = config_keys - os.environ.keys()
+                apply_config_to_args(args)
+            if not args.llm:
+                raise ValueError("specify --llm-provider or configure the LLM provider with --config")
+            llm_evaluator = get_validated_evaluator(args.llm, model=args.model, verbose=verbose)
+            print_header(f"LLM testing enabled with {args.llm} (model: {args.model or 'default'})")
+        except (OSError, ValueError, TypeError) as error:
+            print_fail(f"Failed to initialize LLM evaluator: {error}")
+            return 1, {"passed": 0, "failed": 1, "skipped": 0}
+        finally:
+            # Nova's CLI helper exports config defaults for the evaluator factory.
+            for key in unset_config_keys:
+                os.environ.pop(key, None)
+
+    try:
+        test_cases = load_test_cases(tests_dir)
+    except (OSError, yaml.YAMLError, ValueError) as error:
+        print_fail(f"Cannot load test cases: {error}")
+        return 1, {"passed": 0, "failed": 1, "skipped": 0}
     if not test_cases:
-        print_warn("No YAML test case files found")
+        print_warn("No runnable YAML test cases found")
         return 0, {"passed": 0, "failed": 0, "skipped": 0}
 
     print_header(f"Rule Testing: {len(test_cases)} test case(s)")
@@ -262,42 +345,11 @@ def run(
     skipped = 0
 
     for tc in test_cases:
-        rule_file = tc.get("_rule_file", "")
-        rule_name = tc.get("rule_name", "")
-        test_name = tc.get("name")
-        prompt = tc.get("prompt", "")
-        expected_match = tc.get("expected_match")
-
-        if not test_name:
-            source = os.path.basename(tc.get("_source_yaml", "unknown"))
-            print_fail(f"Test case in {source} is missing mandatory 'name' field")
-            failed += 1
-            continue
-
-        if not rule_file:
-            print_fail(f"{test_name}: missing mandatory 'rule_file' field")
-            failed += 1
-            continue
-
-        if not rule_name:
-            print_fail(f"{test_name}: missing mandatory 'rule_name' field")
-            failed += 1
-            continue
-
-        if not prompt:
-            print_fail(f"{test_name}: missing mandatory 'prompt' field")
-            failed += 1
-            continue
-
-        if tc.get("_has_conflict"):
-             print_fail(f"{test_name}: both 'prompt' and 'prompts' defined. Choose only one.")
-             failed += 1
-             continue
-
-        if expected_match is None:
-            print_fail(f"{test_name}: missing mandatory 'expected_match' field")
-            failed += 1
-            continue
+        rule_file = tc["_rule_file"]
+        rule_name = tc["rule_name"]
+        test_name = tc["name"]
+        prompt = tc["prompt"]
+        expected_match = tc["expected_match"]
 
         # Load rule file if not cached
         if rule_file not in rule_cache:
@@ -319,14 +371,23 @@ def run(
             continue
 
         rule = rules_in_file[rule_name]
-        status, detail = run_test(
-            rule, prompt, expected_match, llm_evaluator=_llm_evaluator, verbose=verbose
-        )
+        if "decision_state" in tc and not rule.decision:
+            print_fail(f"{test_name}: decision_state requires a rule with typed checks")
+            failed += 1
+            continue
+        try:
+            status, detail = run_test(
+                rule, prompt, expected_match, llm_evaluator=llm_evaluator, verbose=verbose,
+                decision_config=decision_config, decision_state=tc.get("decision_state"),
+                decision_evaluator=decision_evaluator,
+            )
+        except (ValueError, TypeError) as error:
+            status, detail = "fail", f"Invalid test input: {error}"
 
         if status == "skip":
             skipped += 1
             if verbose:
-                print_warn(f"{test_name} ({rule_name}): {detail}")
+                print_skip(f"{test_name} ({rule_name}): {detail}")
         elif status == "pass":
             passed += 1
             if verbose:
@@ -342,7 +403,7 @@ def run(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Run YAML-driven keyword and LLM tests against Nova rules."
+        description="Run YAML-driven tests against Nova rules, including optional live Decision models."
     )
     parser.add_argument(
         "--rules-dir", default=".",
@@ -358,20 +419,30 @@ def main():
     )
     parser.add_argument(
         "--llm-testing", action="store_true",
-        help="Enable LLM-based evaluation for tests that require it"
+        help="Enable LLM checks (quoted questions) for tests that require them"
     )
     parser.add_argument(
         "--llm-provider", type=str, default=None,
-        choices=["openai", "anthropic", "azure", "ollama", "groq"],
+        choices=["openai", "anthropic", "azure", "ollama", "groq", "openrouter"],
         help="Specify the LLM provider to use (e.g., 'openai', 'ollama')"
     )
     parser.add_argument(
         "--llm-model", type=str, default=None,
         help="Specify the model name for the LLM provider"
     )
+    parser.add_argument("--decision-testing", action="store_true", help="Enable live decision model checks (noul, choice, score)")
+    parser.add_argument("--decision-provider", choices=["openrouter", "ollama"], help="Decision provider")
+    parser.add_argument("--decision-model", help="Decision model ID (required for Ollama)")
+    parser.add_argument("--decision-host", help="Ollama Decision server URL")
+    parser.add_argument("--config", help="Nova configuration file, including API keys")
     args = parser.parse_args()
 
     colorama_init()
+    if not args.llm_testing:
+        logging.getLogger("nova.matcher").addFilter(
+            lambda record: record.getMessage()
+            != "Rule requires LLM evaluation but no evaluator provided and creation disabled."
+        )
     exit_code, _ = run(
         args.rules_dir,
         tests_dir=args.tests_dir,
@@ -379,6 +450,11 @@ def main():
         llm_testing=args.llm_testing,
         llm_provider=args.llm_provider,
         llm_model=args.llm_model,
+        decision_testing=args.decision_testing,
+        decision_provider=args.decision_provider,
+        decision_model=args.decision_model,
+        decision_host=args.decision_host,
+        config=args.config,
     )
     sys.exit(exit_code)
 
